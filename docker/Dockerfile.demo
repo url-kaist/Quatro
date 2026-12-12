@@ -1,0 +1,52 @@
+# Quatro (ICRA 2022) -- self-contained headless demo image (OSRR replication).
+#
+# The upstream docker/Dockerfile is a bare ROS Noetic dev image meant to be used
+# with docker/run.sh (bind-mounted source, catkin build at run time). This image
+# instead bakes the package in, so a plain `docker run` registers the bundled
+# toy KITTI pair (seq 05, scans 000540 -> 001319, downloaded by CMake at build
+# time) and scores the estimate against KITTI odometry ground truth.
+#
+# Build (from the repo root):
+#   docker build --progress=plain -f docker/Dockerfile.demo -t osrr/url-kaist__quatro:demo .
+# Run (CPU only; on hosts whose default Docker runtime is nvidia, add
+# -e NVIDIA_VISIBLE_DEVICES=void):
+#   docker run --rm osrr/url-kaist__quatro:demo
+#   docker run --rm -e TRIALS=20 -e OMP_NUM_THREADS=4 osrr/url-kaist__quatro:demo
+# Upstream regression check (same bounds as docker/regress.sh):
+#   included in the demo output ("upstream bounds" column).
+# With RViz (X11 host):
+#   xhost +local:docker
+#   docker run --rm -it -e DISPLAY=$DISPLAY -v /tmp/.X11-unix:/tmp/.X11-unix osrr/url-kaist__quatro:demo \
+#       bash -lc 'source /ws/devel/setup.bash && roslaunch quatro quatro.launch'
+#
+# Prints per-trial transform, rotation/translation error vs. ground truth and
+# a final "[demo] RESULT: PASS|FAIL" line.
+
+FROM ros:noetic-perception
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3-catkin-tools python3-numpy libomp-dev cmake git ca-certificates curl unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+# KITTI odometry ground-truth poses (1.3 MB) -> GT transform for the toy pair.
+COPY docker/demo/kitti_gt.py /opt/demo/kitti_gt.py
+RUN mkdir -p /tmp/kp && cd /tmp/kp \
+    && curl -fsSL -o poses.zip https://s3.eu-central-1.amazonaws.com/avg-kitti/data_odometry_poses.zip \
+    && unzip -q poses.zip dataset/poses/05.txt \
+    && python3 /opt/demo/kitti_gt.py dataset/poses/05.txt 540 1319 > /opt/demo/gt_05_540_1319.txt \
+    && cat /opt/demo/gt_05_540_1319.txt && rm -rf /tmp/kp
+
+WORKDIR /ws
+COPY . /ws/src/quatro
+# CMake configure downloads materials/000540.bin + 001319.bin (2 MB each) and
+# builds the pmc max-clique library as an ExternalProject.
+RUN /bin/bash -c "source /opt/ros/noetic/setup.bash && catkin init \
+    && catkin config --cmake-args -DCMAKE_BUILD_TYPE=Release \
+    && catkin build quatro --no-status" \
+    && ls -la /ws/src/quatro/materials/*.bin
+
+COPY docker/demo/run_demo.bash docker/demo/evaluate.py /opt/demo/
+# OMP_NUM_THREADS=1 as in upstream docker/run.sh test (more repeatable).
+ENV OMP_NUM_THREADS=1 TRIALS=10 MIN_RATE=0.8
+CMD ["/bin/bash", "/opt/demo/run_demo.bash"]
